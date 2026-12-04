@@ -18,10 +18,18 @@ No idea is used before it has been derived or checked.
 These notes are written **while** I'm learning, not after. Expect them to change: when I understand something
 better later, I go back and correct or rewrite the earlier note. An older note can be less accurate than a newer one.
 
-## Layout
+## File structure
 
-| Where | What |
+```
+learning-notes/
+├── README.md
+├── notes/        numbered notes, NN-topic.md, in the order I wrote them
+├── revision/     quizzes to answer from memory, with worked answers
+└── code/         small scripts that rebuild the examples from the notes
+```
+
+| Folder | What's inside |
 |---|---|
-| `NN-topic.md` | Notes, numbered in the order I wrote them. Each builds on the ones before it. |
+| [`notes/`](notes/) | The main notes. Each is numbered in the order I wrote it and builds on the ones before it. |
 | [`revision/`](revision/) | Quizzes to answer from memory, with worked answers |
-| [`code/`](code/) | Small scripts that rebuild the examples from the notes |
+| [`code/`](code/) | Small scripts that rebuild the examples from the notes. Run them from the repo root, e.g. `python3 code/01-….py` |

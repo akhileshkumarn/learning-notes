@@ -1,9 +1,9 @@
 # Revision quiz 1: row A (ML basics) and C1 (quantization)
 
 Questions to answer from memory, each followed by the worked answer.
-Notes for each lesson: [A1–A3](../04-ml-basics-A1-A3-nodes-loss-gradient-descent.md) ·
-[A4](../05-ml-basics-A4-backpropagation.md) · [A5](../06-ml-basics-A5-overfitting.md) ·
-[A6](../07-ml-basics-A6-why-relu.md) · [C1](../03-quantization-blocks-gptq-awq.md)
+Notes for each lesson: [A1–A3](../notes/04-ml-basics-A1-A3-nodes-loss-gradient-descent.md) ·
+[A4](../notes/05-ml-basics-A4-backpropagation.md) · [A5](../notes/06-ml-basics-A5-overfitting.md) ·
+[A6](../notes/07-ml-basics-A6-why-relu.md) · [C1](../notes/03-quantization-blocks-gptq-awq.md)
 
 ## Key points
 

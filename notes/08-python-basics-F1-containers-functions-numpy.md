@@ -2,8 +2,8 @@
 
 Written from my own answers.
 Previous: [ML basics A6](07-ml-basics-A6-why-relu.md).
-Code: [01: node and loss with loops](code/01-F1-node-and-loss.py) ·
-[02: node and layer with numpy](code/02-F1-numpy-node-and-layer.py)
+Code: [01: node and loss with loops](../code/01-F1-node-and-loss.py) ·
+[02: node and layer with numpy](../code/02-F1-numpy-node-and-layer.py)
 
 Goal: rebuild the A1 node in code, then a whole layer.
 
