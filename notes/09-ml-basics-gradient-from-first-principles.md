@@ -110,6 +110,40 @@ would need billions of forward passes per step. Instead it uses the **shortcuts*
 
 ---
 
+## Where the four effects come from
+
+They all come from the definition, **effect = change in pred ÷ change in the knob**.
+
+For each knob, replace it with (knob + n), keep the other three frozen, and see how much pred grows.
+
+**The two layer-2 knobs** use pred = h × w2 + b2:
+
+| Nudge | New pred | Change in pred | Effect (÷ n) |
+|---|---|---|---|
+| w2 → w2 + n | h × (w2 + n) + b2 = h × w2 + **h × n** + b2 | h × n | **h** |
+| b2 → b2 + n | h × w2 + b2 + **n** | n | **1** |
+
+**The two layer-1 knobs** don't appear in that equation. They're hidden inside h, so first replace h with (x × w1 + b1):
+
+pred = (x × w1 + b1) × w2 + b2
+
+Multiply out the bracket:
+
+pred = x × w1 × w2 + b1 × w2 + b2
+
+| Nudge | What grows | Change in pred | Effect (÷ n) |
+|---|---|---|---|
+| w1 → w1 + n | x × (w1 + n) × w2 = x × w1 × w2 + **x × n × w2** | x × n × w2 | **x × w2** |
+| b1 → b1 + n | (b1 + n) × w2 = b1 × w2 + **n × w2** | n × w2 | **w2** |
+
+With the A4 numbers (x = 1, h = 3.5, w2 = 2), the effects are 3.5, 1, 2 and 2, the same as by nudging in A4.
+
+In short, **a knob's effect is whatever it gets multiplied by on its way to pred.**
+
+Code that trains the network with these effects: [03-training-loop-by-hand.py](../code/03-training-loop-by-hand.py)
+
+---
+
 ## Everything so far, as algebra
 
 1. **Node (A1, A6):** total = x₁w₁ + x₂w₂ + … + b, output = max(0, total)
