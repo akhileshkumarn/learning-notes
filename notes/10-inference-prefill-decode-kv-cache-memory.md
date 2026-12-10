@@ -1,0 +1,350 @@
+# LLM inference: prefill, decode, KV cache and the memory limit
+
+Previous: [ML basics: where the gradient formula comes from](09-ml-basics-gradient-from-first-principles.md).
+Code: [`code/04-inference-speed-model.py`](../code/04-inference-speed-model.py).
+
+The question behind this note: why can't a good open model just run fast on an 8 GB laptop, and what does
+faster hardware actually fix?
+
+**Inference** means running a model that is already trained, to produce text.
+
+---
+
+## 1. Tokens, one at a time
+
+A **token** is a piece of text (often a word or part of a word). Each token becomes a list of numbers, its
+**embedding**. The model takes all the tokens so far and predicts **one** next token. That token is added to
+the text and the model runs again.
+
+| Tokens so far | Next token |
+|---|---|
+| The sky | is |
+| The sky is | blue |
+| The sky is blue | . |
+
+---
+
+## 2. Prefill and decode
+
+| Phase | What it does |
+|---|---|
+| **Prefill** | Process the whole prompt and produce the first output token |
+| **Decode** | Produce every later output token, one at a time |
+
+### What happens inside a layer
+
+My Qwen2.5-0.5B (from its config file): each token's list has **896** numbers, and there are **24** layers.
+
+A layer with 896 nodes, each with 896 weights, has 896 × 896 weights. That count **doesn't depend on how many
+tokens there are**. A token is not a node: each token is one input that goes through all the nodes.
+
+Like training on several examples with the same w, every token uses the **same** weights.
+
+Tiny example: 1 node with weights [1, 2], 3 tokens.
+
+| Token | Its numbers | Output = 1×a + 2×b |
+|---|---|---|
+| The | [3, 1] | 5 |
+| sky | [0, 2] | 4 |
+| is | [1, 1] | 3 |
+
+The weights were loaded **once** and used 3 times. In practice the 100 prompt tokens are stacked as a table
+of 100 rows × 896 numbers, and the whole table goes through layer 1, then layer 2, and so on.
+
+### Why prompt tokens can go together
+
+They are all known at the start, so there's nothing to wait for. The weights are fetched from memory **once**
+and used on all 100 rows.
+
+The model gives a guess for the next token at **every** position, but the guesses at positions 1–99 are
+thrown away (those tokens are already known). Only the guess at position 100 is used: it's the first output
+token. Tokens 1–99 are processed so that token 100 can **look back** at them (attention).
+
+(In training, the guesses at every position are used, because each can be checked against the real next token.)
+
+### Why output tokens can't
+
+To compute what follows "blue", "blue" must already exist. Each new token needs its own trip through every
+layer. During decode the table has just **1 row**, but all the weights still have to be loaded. They are
+reloaded because the chip's fast on-chip memory is far too small to hold the whole model.
+
+### Correction to the layer picture
+
+- After the weighted sum there's an **activation** (like ReLU).
+- The last of the 24 layers still gives 896 numbers. One final layer turns them into a **score for every
+  token in the vocabulary** (151,936 for Qwen), and the highest is picked.
+- A real LLM "layer" is a block: **attention** (where tokens look back at earlier tokens, the only place
+  they affect each other) + a small network that treats each token on its own.
+
+**Trust gap:** how attention works is taken on trust here.
+
+---
+
+## 3. KV cache
+
+For attention, each token leaves behind two lists of numbers in each layer: a **key (K)** and a **value (V)**.
+
+**Trust gap:** how K and V are computed and used is attention math, for a later note.
+
+**Why they never change:** a token only looks **back**, never forward. Token 1's K and V depend only on
+token 1, token 2's only on tokens 1–2, and so on. Adding "blue" later can't change any earlier token's K or V.
+So they can be stored and reused. That store is the **KV cache**.
+
+### What it saves
+
+100-token prompt and a 100-token reply.
+
+**Without a cache**, each step feeds the whole text so far back in:
+
+| Step | Text fed in | Tokens fed in | Produces |
+|---|---|---|---|
+| 1 | prompt | 100 | output 1 |
+| 2 | prompt + output 1 | 101 | output 2 |
+| … | … | … | … |
+| 100 | prompt + outputs 1–99 | 199 | output 100 |
+
+Sum 100 + 101 + … + 199: there are 100 numbers. Pair them outside-in: 100 + 199 = 299, 101 + 198 = 299, …
+100 numbers make 50 pairs, so the sum is 50 × 299 = **14,950**.
+(Check the trick: 3 + 4 + 5 + 6 = 18 directly, and (3 + 6) + (4 + 5) = 2 × 9 = 18 ✓.)
+
+**With a cache**, every token that goes through the layers has its K and V stored, whether it came from the
+prompt or was generated. Once stored, it's never processed again.
+
+| Step | Fed through the layers | Only read from the cache | Produces |
+|---|---|---|---|
+| prefill | tokens 1–100 (together) | nothing | token 101 |
+| 2 | token 101 | 1–100 | token 102 |
+| 3 | token 102 | 1–101 | token 103 |
+| … | … | … | … |
+| 100 | token 199 | 1–198 | token 200 |
+
+Total = 100 + 99 × 1 = **199**.
+
+| What gets reprocessed | Total token-processings |
+|---|---|
+| Nothing cached: everything, every step | 14,950 |
+| Only the prompt cached | 100 + (1 + 2 + … + 99) = 100 + 4,950 = 5,050 |
+| Everything cached (the real KV cache) | **199** |
+
+### What it costs
+
+Per token, 1 K list + 1 V list in every layer:
+
+$$\text{KV bytes per token} = 2 \cdot L \cdot d_{kv} \cdot (\text{bytes per number})$$
+
+Qwen2.5-0.5B (config: 24 layers, 2 key/value heads of 64 numbers = 128 numbers per list, 16-bit):
+
+2 × 24 × 128 × 2 = **12,288 bytes ≈ 12 KB per token**
+
+At its maximum context of 32,768 tokens: 12,288 × 32,768 ≈ **0.4 GB**, about 40% on top of its 1 GB of weights.
+
+**Trust gap:** why the K/V list is 128 numbers and not 896 is an attention detail.
+
+Two consequences:
+
+1. Memory grows with the conversation.
+2. Every decode step reads **all the weights + the whole cache**.
+
+The KV cache doesn't make the model smaller. It's **extra** memory on top of the weights.
+
+---
+
+## 4. The speed limits, derived
+
+### Symbols
+
+| Symbol | Meaning | Where I get it |
+|---|---|---|
+| P | parameters | model card ("1.5B" = 1.5 × 10⁹) |
+| b | bytes per parameter | 8 bits = 1 byte, so 16-bit → 2, 4-bit → 0.5 |
+| L | layers | config file |
+| d_kv | numbers per K or V list | config file |
+| B | memory bandwidth (bytes/s) | spec sheet, or measure |
+| F | math speed (operations/s) | spec sheet (peak), or time a big matrix multiply |
+| n | tokens going through together | prefill: prompt length; decode: 1 |
+
+### Load time
+
+The weights are P × b bytes, and memory delivers B bytes per second:
+
+$$T_{\text{load}} = \frac{P \cdot b}{B}$$
+
+There's **no n**: the weights load once per pass, whether 1 or 100 tokens use them.
+
+### Math time
+
+One node with 896 inputs: y = w₁x₁ + … + w₈₉₆x₈₉₆ is 896 multiplications + 895 additions ≈ **2 operations
+per weight**. Every weight is used once per token, so one token takes **2P operations**. n tokens take 2P·n.
+Time = operations ÷ (operations per second):
+
+$$T_{\text{math}} = \frac{2P \cdot n}{F}$$
+
+**Trust gap:** attention adds a little math beyond 2P. It's small unless the text is very long.
+
+### What F is
+
+$$F = \text{cores} \times \text{clock speed} \times \text{operations per core per tick}$$
+
+- **Tick:** the chip's clock beats like a metronome, and each part of the chip takes one step per tick.
+  3 GHz = 3 × 10⁹ ticks per second. (Ticks are time, bits are data.)
+- **Operations per tick:** a wide core holds, say, 8 numbers side by side and multiplies 8 pairs with one
+  instruction. Many chips also multiply and add in one step (a × b + c = 2 operations).
+  Example: 3 GHz × 8 × 2 = 48 billion ops/s per core; 8 cores → 384 billion.
+- F is set **inside the chip**. It doesn't depend on RAM (that's B).
+
+**Measured on my M1 CPU:** multiply two 2048 × 2048 tables of 32-bit numbers (= 2048 tokens × a 2048-node layer).
+There are 2048 × 2048 outputs, each a sum of 2048 products ≈ 2 × 2048 operations, so 2 × 2048³ ≈ 17.2 billion
+operations. Fastest of 5 runs: 19.4 ms. F ≈ 17.2 × 10⁹ ÷ 0.0194 ≈ **885 × 10⁹ ops/s**.
+
+**Trust gaps:** this is higher than 8 plain cores would give, possibly because numpy uses a matrix unit
+inside the M1 (not checked). It measures a big table (n = 2048). With n = 1, real speed is lower.
+
+### The slower one wins
+
+Loading and math happen at the same time (the next layer's weights arrive while the current one is computed):
+
+$$T = \max(T_{\text{load}},\ T_{\text{math}}) \qquad \text{speed} = \frac{n}{T}$$
+
+- T_load larger → **memory-bound**
+- T_math larger → **compute-bound**
+
+### Qwen2.5-0.5B, 16-bit, on my M1
+
+P = 0.5 × 10⁹, b = 2, B ≈ 68 × 10⁹ (Apple's spec, not measured), F ≈ 885 × 10⁹ (measured).
+
+- T_load = 10⁹ ÷ 68 × 10⁹ = **14.7 ms**
+- math for one token = 10⁹ ÷ 885 × 10⁹ = **1.13 ms**
+
+| | T_load | T_math | T | Speed | Bound |
+|---|---|---|---|---|---|
+| Prefill (n = 100) | 14.7 ms | 113 ms | 113 ms | 885 tok/s | compute |
+| Decode (n = 1) | 14.7 ms | 1.13 ms | 14.7 ms | 68 tok/s | memory |
+
+Same chip, same model: the bottleneck flips **only because of n**.
+
+### Where it flips
+
+$$\frac{2P \cdot n}{F} = \frac{P \cdot b}{B} \;\Rightarrow\; n = \frac{F \cdot b}{2B}$$
+
+On my M1: 885 × 2 ÷ (2 × 68) ≈ **13**. Fewer than ~13 tokens per pass → memory-bound. Decode is always n = 1.
+
+### The decode ceiling
+
+With n = 1, T can't be less than T_load:
+
+$$\text{decode speed} \le \frac{B}{\text{bytes per token}} = \frac{B}{P \cdot b + \text{KV cache bytes}}$$
+
+Qwen at the full 32,768-token context: 68 ÷ (1 + 0.4) ≈ **48.5 tok/s**. Long conversations decode slower.
+
+### What 4-bit changes
+
+Only b changes, 2 → 0.5. The number of operations stays the same.
+
+- My M1: T_load = 3.68 ms, T_math = 1.13 ms → still memory-bound → **272 tok/s**, the full 4×.
+- A weaker chip (F = 100 × 10⁹, made up): math per token = 10 ms.
+
+| | T_load | T_math | T | Decode speed |
+|---|---|---|---|---|
+| 16-bit | 14.7 ms | 10 ms | 14.7 ms | 68 tok/s |
+| 4-bit | 3.68 ms | 10 ms | 10 ms | 100 tok/s |
+
+Only **1.47×**, because math became the slower part. 4-bit helps decode most when it's memory-bound.
+The cost is accuracy: my Qwen's perplexity went from 16.52 to 18.18 with 4-bit GPTQ.
+
+**Trust gaps:** loading and math never overlap perfectly, and 4-bit numbers need unpacking before the math.
+These numbers are **ceilings**.
+
+---
+
+## 5. CPU, GPU, NPU
+
+The three mainly differ in **F**:
+
+| Chip | Built like | F | Flexibility |
+|---|---|---|---|
+| CPU | A few powerful cores (M1: 8) | moderate | runs anything |
+| GPU | Hundreds to thousands of simple lanes running the same instruction | high | anything that repeats the same math on many numbers |
+| NPU | A fixed grid of multiply-add units, often on 8-bit numbers | very high for its size and power | only neural-network matrix math |
+
+(Apple advertises the M1 Neural Engine at about 11 trillion operations per second: their claim, not measured.)
+
+On phones and Macs, all three **share the same memory**, so **B stays the same** whichever chip runs the model.
+(A desktop graphics card is different: it has its own faster memory.)
+
+Moving from CPU to NPU raises F:
+
+- T_math shrinks → **prefill** (compute-bound) speeds up by about the F ratio.
+- T_load is unchanged → **decode** (memory-bound) barely changes.
+- The flip point F·b ÷ 2B goes **up**, so decode stays memory-bound.
+
+---
+
+## 6. The method
+
+1. **Weight size** = P · b
+2. **KV cache** = 2 · L · d_kv · bytes per number × tokens so far
+3. **Fits?** weights + cache ≤ memory left after the system and apps
+4. **T_load** = bytes loaded ÷ B (bytes = P·b, plus the cache in decode)
+5. **T_math** = 2P · n ÷ F
+6. **T** = max(T_load, T_math): memory-bound or compute-bound
+7. **Speed** = n ÷ T
+8. **Flip point** n = F·b ÷ 2B
+9. **Total reply time** = T_prefill + (output tokens − 1) × T_decode (prefill gives the 1st output)
+10. **Quantization:** change b and repeat. Only T_load changes.
+
+## 7. Worked problem
+
+**Machine:** 8 GB, 3 GB used by the system. B = 60 GB/s, F = 600 × 10⁹ ops/s.
+**Model:** P = 1.5 × 10⁹, L = 28, d_kv = 256, cache in 16-bit.
+**Task:** 200-token prompt, 300-token reply. Made-up numbers, 1 GB = 10⁹ bytes.
+
+### 16-bit (b = 2)
+
+1. Size = 1.5 × 10⁹ × 2 = **3 GB**
+2. KV per token = 2 × 28 × 256 × 2 = **28,672 bytes**; at 500 tokens ≈ **0.014 GB**
+3. 3.01 GB ≤ 5 GB → **fits**
+4. T_load = 3 ÷ 60 = **50 ms**
+5. 2P = 3 × 10⁹ operations per token; ÷ 600 × 10⁹ = **5 ms** per token
+6. Prefill (n = 200): max(50, 1000) = **1 s** → compute-bound. Decode (n = 1): max(50, 5) = **50 ms** → memory-bound
+7. Prefill **200 tok/s**, decode **20 tok/s** (19.9 with the full cache)
+8. Flip point = 600 × 2 ÷ (2 × 60) = **10**
+9. Total = 1 + 299 × 0.05 = **15.95 s**
+
+### 4-bit (b = 0.5)
+
+1. Size = **0.75 GB**
+4. T_load = 0.75 ÷ 60 = **12.5 ms**
+5. Math unchanged: **5 ms** per token
+6. Prefill: max(12.5, 1000) = 1 s → **200 tok/s, no faster**. Decode: max(12.5, 5) = 12.5 ms → **80 tok/s, 4× faster**
+8. Flip point = 600 × 0.5 ÷ 120 = **2.5**
+9. Total = 1 + 299 × 0.0125 = **4.74 s**
+
+### What it shows
+
+1. Prefill is limited by math, decode by memory. The only difference is n.
+2. 4-bit made decode 4× faster and prefill no faster.
+3. For a long reply, decode dominates: 14.95 of the 15.95 s.
+4. The KV cache matters only for long texts.
+
+### Also: CPU vs NPU
+
+1B parameters, 16-bit, B = 50 GB/s, prompt n = 100. CPU F = 100 × 10⁹, NPU F = 400 × 10⁹.
+T_load = 40 ms for both (shared memory). Math per token: CPU 20 ms, NPU 5 ms.
+
+| | T_load | T_math | T | Speed |
+|---|---|---|---|---|
+| CPU prefill | 40 ms | 2000 ms | 2000 ms | 50 tok/s |
+| NPU prefill | 40 ms | 500 ms | 500 ms | 200 tok/s (4×) |
+| CPU decode | 40 ms | 20 ms | 40 ms | 25 tok/s |
+| NPU decode | 40 ms | 5 ms | 40 ms | 25 tok/s (1×) |
+
+4× faster math: prefill 4×, decode nothing.
+
+---
+
+## Knowledge gaps I had
+
+- I thought prompt tokens went through **one after another**, each predicting the next word. They go through
+  **together**, and their guesses are thrown away: they're processed so the last token can look back at them.
+- I thought only the **prompt** was cached and generated tokens were reprocessed. **Every** token is cached
+  once it has gone through the layers, so each decode step processes exactly 1 token.
