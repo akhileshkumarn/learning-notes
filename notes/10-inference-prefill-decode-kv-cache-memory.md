@@ -348,3 +348,9 @@ T_load = 40 ms for both (shared memory). Math per token: CPU 20 ms, NPU 5 ms.
   **together**, and their guesses are thrown away: they're processed so the last token can look back at them.
 - I thought only the **prompt** was cached and generated tokens were reprocessed. **Every** token is cached
   once it has gone through the layers, so each decode step processes exactly 1 token.
+- I used 0.5 bytes per number for the KV cache because the weights were 4-bit. The cache has its **own**
+  format (often 16-bit): quantizing the weights doesn't shrink it.
+- I compared load **times** when asked about the decode **ceiling**. The ceiling is a speed, 1 ÷ T_load,
+  so a shorter load time gives a **higher** ceiling.
+
+Problems and quiz for this note: [revision 2](../revision/02-inference-speed-problems-and-quiz.md).
