@@ -147,6 +147,16 @@ Two consequences:
 
 The KV cache doesn't make the model smaller. It's **extra** memory on top of the weights.
 
+### In short
+
+- It **stores** K and V, for every token, in every layer.
+- It **saves** redoing the math for all the old tokens on every run.
+- It **costs** RAM space, growing with every token, and more bytes to carry on every decode run.
+
+**Why does a long chat get slower? Is it because the RAM is filling up?** No. The new token looks back at every
+earlier token, so each decode run carries the whole cache to the chip along with the weights. More bytes per
+run means a longer T_load. Filling the RAM is a separate problem: whether everything fits at all.
+
 ---
 
 ## 4. The speed limits, derived
@@ -171,6 +181,21 @@ $$T_{\text{load}} = \frac{P \cdot b}{B}$$
 
 There's **no n**: the weights load once per pass, whether 1 or 100 tokens use them.
 
+**Are the weights loaded once, or again for every token?** There are two different moves:
+
+| Move | How often |
+|---|---|
+| Disk → RAM | once, when the model is opened |
+| RAM → chip | **again on every run** |
+
+T_load is the second one. A **run** is one full pass through all the layers. The chip's own storage is far
+smaller than the model, so each layer's weights are used and then overwritten by the next layer's. Prefill is
+one run. Every decoded token is another run, so 100 output tokens carry all the weights about 100 times.
+
+**Prefill depends on n, so why doesn't T_load?** All the tokens in a run use the same weights: layer 1 arrives
+once, all 100 tokens are multiplied with it, and only then does layer 2 replace it. That's one carry and 100
+tokens' worth of math. So n appears in T_math, not in T_load.
+
 ### Math time
 
 One node with 896 inputs: y = w₁x₁ + … + w₈₉₆x₈₉₆ is 896 multiplications + 895 additions ≈ **2 operations
@@ -178,6 +203,12 @@ per weight**. Every weight is used once per token, so one token takes **2P opera
 Time = operations ÷ (operations per second):
 
 $$T_{\text{math}} = \frac{2P \cdot n}{F}$$
+
+In words: how long the chip takes to do all the multiplications and additions of one run, if the weights were
+already there.
+
+**n is the tokens in one run, not the tokens I want generated.** In decode n stays 1 however long the reply is.
+A longer reply means more runs, not a bigger n.
 
 **Trust gap:** attention adds a little math beyond 2P. It's small unless the text is very long.
 
@@ -191,6 +222,8 @@ $$F = \text{cores} \times \text{clock speed} \times \text{operations per core pe
   instruction. Many chips also multiply and add in one step (a × b + c = 2 operations).
   Example: 3 GHz × 8 × 2 = 48 billion ops/s per core; 8 cores → 384 billion.
 - F is set **inside the chip**. It doesn't depend on RAM (that's B).
+- **On a spec sheet** it's called compute throughput, in **FLOPS** (floating-point operations per second) or
+  **TOPS** (trillion operations per second, common for NPUs). These are peak values.
 
 **Measured on my M1 CPU:** multiply two 2048 × 2048 tables of 32-bit numbers (= 2048 tokens × a 2048-node layer).
 There are 2048 × 2048 outputs, each a sum of 2048 products ≈ 2 × 2048 operations, so 2 × 2048³ ≈ 17.2 billion
@@ -207,6 +240,32 @@ $$T = \max(T_{\text{load}},\ T_{\text{math}}) \qquad \text{speed} = \frac{n}{T}$
 
 - T_load larger → **memory-bound**
 - T_math larger → **compute-bound**
+
+**Why the larger one, and not the sum?** Two different parts work at the same time: memory brings layer 2 while
+the math units compute layer 1. Example with 4 layers, each 10 ms to carry and 2 ms to compute:
+
+| Layer | Carrying | Math |
+|---|---|---|
+| 1 | 0–10 ms | 10–12 ms |
+| 2 | 10–20 ms | 20–22 ms |
+| 3 | 20–30 ms | 30–32 ms |
+| 4 | 30–40 ms | 40–42 ms |
+
+The sum would be 40 + 8 = 48 ms, but it finishes at 42 ms, close to max(40, 8) = 40. The extra 2 ms is the
+last layer's math, a smaller share when there are more layers.
+
+**What "bound" means:** limited by. To find the limit, compare the two **times** inside one run, not the prefill
+and decode speeds. To test it, improve one part and see if the speed changes.
+Example: P = 4 × 10⁹, 4-bit, B = 80 GB/s, F = 2 × 10¹² ops/s.
+
+| | Prefill (n = 200) | Decode (n = 1) |
+|---|---|---|
+| Original | max(25, 800) ms → 250 tok/s | max(25, 4) ms → 40 tok/s |
+| Memory 2× faster | max(12.5, 800) → 250, no change | max(12.5, 4) → 80, doubles |
+| Math 2× faster | max(25, 400) → 500, doubles | max(25, 2) → 40, no change |
+
+Prefill only improves with faster math, so it's compute-bound. Decode only improves with faster memory, so
+it's memory-bound.
 
 ### Qwen2.5-0.5B, 16-bit, on my M1
 
@@ -228,6 +287,18 @@ $$\frac{2P \cdot n}{F} = \frac{P \cdot b}{B} \;\Rightarrow\; n = \frac{F \cdot b
 
 On my M1: 885 × 2 ÷ (2 × 68) ≈ **13**. Fewer than ~13 tokens per pass → memory-bound. Decode is always n = 1.
 
+**Why does the limit change there?** Look at who is waiting. Example: 40 ms to carry, 2 ms of math per token.
+
+| n | Math | Who waits | Speed |
+|---|---|---|---|
+| 1 | 2 ms | math waits 38 ms for weights | 25 tok/s |
+| 10 | 20 ms | math waits 20 ms | 250 tok/s |
+| 20 | 40 ms | nobody | 500 tok/s |
+| 100 | 200 ms | weights wait for the math | 500 tok/s |
+
+Below 20 the math units have empty time, so an extra token is free. Above 20 there's none left, so every extra
+token adds 2 ms. The flip point is the number of tokens whose math exactly fills the carrying time: 40 ÷ 2 = 20.
+
 ### The decode ceiling
 
 With n = 1, T can't be less than T_load:
@@ -239,6 +310,9 @@ Qwen at the full 32,768-token context: 68 ÷ (1 + 0.4) ≈ **48.5 tok/s**. Long 
 ### What 4-bit changes
 
 Only b changes, 2 → 0.5. The number of operations stays the same.
+
+So T_load drops to a quarter and T_math doesn't move. **Prefill is limited by math, and 4-bit doesn't change the
+number of operations**, so prefill gains nothing. Decode is limited by carrying, so it gains up to 4×.
 
 - My M1: T_load = 3.68 ms, T_math = 1.13 ms → still memory-bound → **272 tok/s**, the full 4×.
 - A weaker chip (F = 100 × 10⁹, made up): math per token = 10 ms.
@@ -277,6 +351,12 @@ Moving from CPU to NPU raises F:
 - T_load is unchanged → **decode** (memory-bound) barely changes.
 - The flip point F·b ÷ 2B goes **up**, so decode stays memory-bound.
 
+**Why might chatbot replies barely get faster with 10× the math speed?** A reply is mostly decode, and decode's
+math was already finished early and waiting. T_math shrinks, but T_load is still the maximum.
+
+Prefill's gain also has a limit. With 40 ms of carrying and 200 ms of math, 10× faster math takes 20 ms, but the
+run still takes 40 ms: 5× faster, not 10×. Speeding up a part only helps while it's the slower part.
+
 ---
 
 ## 6. The method
@@ -291,6 +371,17 @@ Moving from CPU to NPU raises F:
 8. **Flip point** n = F·b ÷ 2B
 9. **Total reply time** = T_prefill + (output tokens − 1) × T_decode (prefill gives the 1st output)
 10. **Quantization:** change b and repeat. Only T_load changes.
+
+### Words to use
+
+Both times are work ÷ speed. The proper names:
+
+| Everyday word | Carrying (T_load) | Math (T_math) |
+|---|---|---|
+| work, "distance" | **bytes moved per run** (data movement) | **number of operations** (compute work) |
+| speed | **memory bandwidth** (B) | **compute throughput** (F) |
+
+Example: "4-bit cuts the weight bytes moved per token to a quarter, so memory-bound decode can run up to 4× faster."
 
 ## 7. Worked problem
 
@@ -341,16 +432,5 @@ T_load = 40 ms for both (shared memory). Math per token: CPU 20 ms, NPU 5 ms.
 4× faster math: prefill 4×, decode nothing.
 
 ---
-
-## Knowledge gaps I had
-
-- I thought prompt tokens went through **one after another**, each predicting the next word. They go through
-  **together**, and their guesses are thrown away: they're processed so the last token can look back at them.
-- I thought only the **prompt** was cached and generated tokens were reprocessed. **Every** token is cached
-  once it has gone through the layers, so each decode step processes exactly 1 token.
-- I used 0.5 bytes per number for the KV cache because the weights were 4-bit. The cache has its **own**
-  format (often 16-bit): quantizing the weights doesn't shrink it.
-- I compared load **times** when asked about the decode **ceiling**. The ceiling is a speed, 1 ÷ T_load,
-  so a shorter load time gives a **higher** ceiling.
 
 Problems and quiz for this note: [revision 2](../revision/02-inference-speed-problems-and-quiz.md).
